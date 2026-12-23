@@ -1,5 +1,6 @@
 # Немецкие слова -> MP3 с паузами
 # Запуск: streamlit run vokabeln_audio.py
+import re
 from pathlib import Path
 
 import lameenc
@@ -44,6 +45,29 @@ def silence(seconds):
     return b"\x00\x00" * int(RATE * seconds)
 
 
+SHORT = {"jmd": "jemand", "jmdn": "jemanden", "jmdm": "jemandem",
+         "jmds": "jemandes", "etw": "etwas"}
+
+
+def clean_parts(text):
+    """Делит по / , ; и убирает знаки, чтобы голос их не читал."""
+    for short, full in SHORT.items():
+        text = re.sub(rf"\b{short}\b\.?", full, text)
+    # названия падежей не читаем: (an + Dat.) -> an
+    text = re.sub(r"\b(Akk|Dat|Gen|Nom)\b\.?", " ", text)
+    parts = []
+    for piece in re.split(r"[/\\,;|]+", text):
+        piece = re.sub(r"[^\w\s\-’'\u0301]|_", " ", piece)
+        piece = " ".join(w for w in piece.split() if w.strip("-"))
+        if piece:
+            parts.append(piece)
+    return parts
+
+
+def say(text, voice, stretch=1.0):
+    return silence(0.4).join(speak(p, voice, stretch) for p in clean_parts(text))
+
+
 def to_mp3(pcm):
     enc = lameenc.Encoder()
     enc.set_bit_rate(64)
@@ -70,7 +94,7 @@ ru_voice = st.selectbox("Русский голос", ru_list)
 
 sample = st.text_input("Проба немецкого голоса", "Die Anbindung an öffentliche Verkehrsmittel")
 if st.button("Послушать пробу"):
-    st.audio(to_mp3(speak(sample, de_voice, stretch)), format="audio/mp3")
+    st.audio(to_mp3(say(sample, de_voice, stretch)), format="audio/mp3")
 
 if file:
     sheets = pd.read_excel(file, sheet_name=None, header=None, dtype=str)
@@ -89,8 +113,20 @@ if file:
         st.error("Не нашёл двух колонок: немецкий и русский.")
         st.stop()
     table = pd.concat(tables, ignore_index=True)
+    # пропускаем строки с названиями колонок
+    titles = ["немецкий", "немецкое слово", "deutsch"]
+    table = table[~table["Немецкий"].str.strip().str.lower().isin(titles)]
     words = table.values.tolist()
-    st.write(f"Найдено слов: {len(words)}")
+    total = len(words)
+    st.write(f"Всего слов в файле: {total}")
+    first, last = 1, total
+    if total > 1:
+        left, right = st.columns(2)
+        first = int(left.number_input("С какого слова", 1, total, 1))
+        last = int(right.number_input("По какое", first, total, min(first + 49, total)))
+    words = words[first - 1:last]
+    table = table.iloc[first - 1:last]
+    st.write(f"Выбрано слов: {len(words)}")
     st.dataframe(table)
 
     if words and st.button("Создать MP3"):
@@ -98,15 +134,16 @@ if file:
         parts = []
         try:
             for i, (de, ru) in enumerate(words):
-                german = speak(de.strip(), de_voice, stretch)
-                russian = speak(ru.strip(), ru_voice)
+                german = say(de.strip(), de_voice, stretch)
+                russian = say(ru.strip(), ru_voice)
                 parts += [russian, silence(think), german, silence(1), german]
                 parts.append(silence(gap))
                 bar.progress((i + 1) / len(words))
             st.session_state.mp3 = to_mp3(b"".join(parts))
+            st.session_state.name = f"vokabeln_{first}-{last}.mp3"
         except Exception as e:
             st.error(f"Не получилось (пришлите этот текст в чат): {e}")
 
 if "mp3" in st.session_state:
     st.audio(st.session_state.mp3, format="audio/mp3")
-    st.download_button("Скачать MP3", st.session_state.mp3, "vokabeln.mp3", "audio/mpeg")
+    st.download_button("Скачать MP3", st.session_state.mp3, st.session_state.name, "audio/mpeg")

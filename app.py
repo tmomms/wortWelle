@@ -1,5 +1,6 @@
 # Немецкие слова -> MP3 с паузами
 # Запуск: streamlit run vokabeln_audio.py
+import random
 import re
 from pathlib import Path
 
@@ -175,12 +176,18 @@ if file:
         theme = st.selectbox("Тема", ["Все слова"] + themes)
         if theme != "Все слова":
             table = table[table["Тема"] == theme]
-    size = int(st.number_input("Слов в уроке", 5, 100, 20, 5))
+    size = int(st.number_input("Слов в уроке", 5, 100, 50, 5))
     count = (len(table) - 1) // size + 1
     lesson = st.selectbox(
         "Урок", range(1, count + 1),
-        format_func=lambda n: f"Урок {n} из {count}")
+        format_func=lambda n: f"Урок {n}: слова {(n - 1) * size + 1}–{min(n * size, len(table))}")
     table = table.iloc[(lesson - 1) * size:lesson * size]
+    if st.checkbox("Перемешать слова внутри урока"):
+        if st.button("Перемешать заново") or "seed" not in st.session_state:
+            st.session_state.seed = random.randrange(1_000_000)
+        order = list(range(len(table)))
+        random.Random(st.session_state.seed).shuffle(order)
+        table = table.iloc[order]
     words = table[["Немецкий", "Русский"]].values.tolist()
     st.dataframe(table, hide_index=True)
 

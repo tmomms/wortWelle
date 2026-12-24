@@ -49,14 +49,37 @@ SHORT = {"jmd": "jemand", "jmdn": "jemanden", "jmdm": "jemandem",
          "jmds": "jemandes", "etw": "etwas"}
 
 
-def clean_parts(text):
+GRAMMAR = r"\+|\b(Akk|Dat|Gen|Nom|Inf|Pl)\b"
+PREPS = ("an auf aus bei durch für gegen in mit nach ohne über um unter "
+         "von vor zu").split()
+NOTES = r"разг|груб|пренебр|офиц|устар|мед\.|пословица|грамм"
+
+
+def strip_notes(text, german, preps):
+    """Убирает пометки в скобках только из озвучки (на экране они остаются)."""
+    def replace(m):
+        inner = m.group(1)
+        if german and re.search(GRAMMAR, inner):
+            found = [w for w in re.findall(r"\w+", inner) if w in PREPS]
+            return " " + " ".join(found) if preps else " "
+        if german and re.search("[а-яё]", inner, re.I):
+            return " "  # русские пометки немецким голосом не читаем
+        if re.search(NOTES, inner):
+            return " "
+        return " " + inner + " "
+    return re.sub(r"\(([^()]*)\)", replace, text)
+
+
+def clean_parts(text, german=False, preps=True):
     """Делит по / , ; и убирает знаки, чтобы голос их не читал."""
     for short, full in SHORT.items():
         text = re.sub(rf"\b{short}\b\.?", full, text)
-    # названия падежей не читаем: (an + Dat.) -> an
-    text = re.sub(r"\b(Akk|Dat|Gen|Nom)\b\.?", " ", text)
+    text = strip_notes(text.replace("|", ""), german, preps)
     parts = []
-    for piece in re.split(r"[/\\,;|]+", text):
+    for piece in re.split(r"[/\\,;]+", text):
+        piece = piece.strip()
+        if german and piece.startswith("-"):
+            continue  # окончание множественного числа: -en, -n
         piece = re.sub(r"[^\w\s\-’'\u0301]|_", " ", piece)
         piece = " ".join(w for w in piece.split() if w.strip("-"))
         if piece:
@@ -64,8 +87,28 @@ def clean_parts(text):
     return parts
 
 
-def say(text, voice, stretch=1.0):
-    return silence(0.4).join(speak(p, voice, stretch) for p in clean_parts(text))
+def say(text, voice, stretch=1.0, german=False, preps=True):
+    return silence(0.4).join(
+        speak(p, voice, stretch) for p in clean_parts(text, german, preps))
+
+
+def word_key(german):
+    """Ключ для поиска повторов: без скобок, знака | и множественного числа."""
+    text = re.sub(r"\([^()]*\)", " ", german.replace("|", ""))
+    text = re.sub(r",\s*(-\S*|[A-ZÄÖÜ]\S*)?\s*$", "", text.strip())
+    return " ".join(text.lower().split())
+
+
+def remove_repeats(table):
+    """Оставляет каждое слово один раз, разные переводы объединяет."""
+    found = {}
+    for de, ru, theme in table.values.tolist():
+        key = word_key(de)
+        if key not in found:
+            found[key] = [de.strip(), ru.strip(), theme]
+        elif ru.strip().lower() not in found[key][1].lower():
+            found[key][1] += "; " + ru.strip()
+    return pd.DataFrame(found.values(), columns=table.columns)
 
 
 def to_mp3(pcm):
@@ -79,10 +122,11 @@ def to_mp3(pcm):
 
 st.title("Немецкие слова → MP3")
 
-file = st.file_uploader("Excel: колонка A — немецкий, колонка B — русский", type=["xlsx"])
+file = st.file_uploader("Excel: A — немецкий, B — русский, C — тема (по желанию)", type=["xlsx"])
 think = st.slider("Пауза, чтобы вспомнить (сек)", 1.0, 8.0, 3.5, 0.5)
 gap = st.slider("Пауза между словами (сек)", 0.5, 6.0, 2.0, 0.5)
 stretch = st.slider("Замедление немецкой речи (больше = медленнее)", 1.0, 2.5, 1.7, 0.1)
+preps = st.checkbox("Озвучивать предлоги из скобок (an, auf, mit)", True)
 get_voices()
 de_list = sorted((p.stem for p in FOLDER.glob("de_DE-*.onnx")), reverse=True)
 ru_list = sorted(p.stem for p in FOLDER.glob("ru_RU-*.onnx"))
@@ -94,7 +138,7 @@ ru_voice = st.selectbox("Русский голос", ru_list)
 
 sample = st.text_input("Проба немецкого голоса", "Die Anbindung an öffentliche Verkehrsmittel")
 if st.button("Послушать пробу"):
-    st.audio(to_mp3(say(sample, de_voice, stretch)), format="audio/mp3")
+    st.audio(to_mp3(say(sample, de_voice, stretch, True, preps)), format="audio/mp3")
 
 if file:
     sheets = pd.read_excel(file, sheet_name=None, header=None, dtype=str)
@@ -106,8 +150,11 @@ if file:
         sheet = sheet.dropna(axis=1, how="all")
         if sheet.shape[1] < 2:
             continue
-        sheet = sheet.iloc[:, :2].dropna()
-        sheet.columns = ["Немецкий", "Русский"]
+        sheet = sheet.iloc[:, :3].dropna(subset=list(sheet.columns[:2]))
+        if sheet.shape[1] == 2:
+            sheet = sheet.assign(theme="")
+        sheet.columns = ["Немецкий", "Русский", "Тема"]
+        sheet = sheet.fillna({"Тема": ""})
         tables.append(sheet)
     if not tables:
         st.error("Не нашёл двух колонок: немецкий и русский.")
@@ -116,31 +163,40 @@ if file:
     # пропускаем строки с названиями колонок
     titles = ["немецкий", "немецкое слово", "deutsch"]
     table = table[~table["Немецкий"].str.strip().str.lower().isin(titles)]
-    words = table.values.tolist()
-    total = len(words)
-    st.write(f"Всего слов в файле: {total}")
-    first, last = 1, total
-    if total > 1:
-        left, right = st.columns(2)
-        first = int(left.number_input("С какого слова", 1, total, 1))
-        last = int(right.number_input("По какое", first, total, min(first + 49, total)))
-    words = words[first - 1:last]
-    table = table.iloc[first - 1:last]
-    st.write(f"Выбрано слов: {len(words)}")
-    st.dataframe(table)
+    before = len(table)
+    table = remove_repeats(table)
+    st.write(f"Слов: {len(table)}, убрано повторов: {before - len(table)}")
+    if table.empty:
+        st.stop()
+    table["Тема"] = table["Тема"].str.strip()
+    theme = "Все слова"
+    themes = sorted(t for t in table["Тема"].unique() if t)
+    if themes:
+        theme = st.selectbox("Тема", ["Все слова"] + themes)
+        if theme != "Все слова":
+            table = table[table["Тема"] == theme]
+    size = int(st.number_input("Слов в уроке", 5, 100, 20, 5))
+    count = (len(table) - 1) // size + 1
+    lesson = st.selectbox(
+        "Урок", range(1, count + 1),
+        format_func=lambda n: f"Урок {n} из {count}")
+    table = table.iloc[(lesson - 1) * size:lesson * size]
+    words = table[["Немецкий", "Русский"]].values.tolist()
+    st.dataframe(table, hide_index=True)
 
     if words and st.button("Создать MP3"):
         bar = st.progress(0.0)
         parts = []
         try:
             for i, (de, ru) in enumerate(words):
-                german = say(de.strip(), de_voice, stretch)
+                german = say(de.strip(), de_voice, stretch, True, preps)
                 russian = say(ru.strip(), ru_voice)
                 parts += [russian, silence(think), german, silence(1), german]
                 parts.append(silence(gap))
                 bar.progress((i + 1) / len(words))
             st.session_state.mp3 = to_mp3(b"".join(parts))
-            st.session_state.name = f"vokabeln_{first}-{last}.mp3"
+            label = re.sub(r"\W+", "_", theme)
+            st.session_state.name = f"{label}_urok_{lesson}.mp3"
         except Exception as e:
             st.error(f"Не получилось (пришлите этот текст в чат): {e}")
 
